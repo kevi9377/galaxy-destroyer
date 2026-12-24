@@ -101,23 +101,25 @@ app.get('/api/me', (req, res) => res.json({ admin: isAdmin(req) }));
 app.post('/api/upload', requireAdmin, upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Файл не получен' });
   const type = req.file.mimetype.startsWith('video') ? 'video' : req.file.mimetype.startsWith('audio') ? 'audio' : 'image';
-  let synced = false;
+  let synced = false, syncError = '';
   if (ghEnabled()) {
     const buf = fs.readFileSync(req.file.path);
-    synced = await ghPutFile(`uploads/${req.file.filename}`, buf, `upload: ${req.file.filename}`);
+    const r = await ghPutFile(`uploads/${req.file.filename}`, buf, `upload: ${req.file.filename}`);
+    synced = r.ok; syncError = r.error || '';
   }
-  res.json({ url: `/uploads/${req.file.filename}`, name: req.file.originalname, type, size: req.file.size, synced, storage: storageMode() });
+  res.json({ url: `/uploads/${req.file.filename}`, name: req.file.originalname, type, size: req.file.size, synced, syncError, storage: storageMode() });
 });
 
 app.post('/api/content', requireAdmin, async (req, res) => {
   if (!req.body || typeof req.body !== 'object') return res.status(400).json({ error: 'Нет данных' });
   db = req.body;
   saveDB(db);
-  let synced = false;
+  let synced = false, syncError = '';
   if (ghEnabled()) {
-    synced = await ghPutFile('data/content.json', Buffer.from(JSON.stringify(db, null, 2), 'utf8'), 'content: обновление с панели автора');
+    const r = await ghPutFile('data/content.json', Buffer.from(JSON.stringify(db, null, 2), 'utf8'), 'content: обновление с панели автора');
+    synced = r.ok; syncError = r.error || '';
   }
-  res.json({ ok: true, synced, storage: storageMode() });
+  res.json({ ok: true, synced, syncError, storage: storageMode() });
 });
 
 // удаление файла из uploads (при замене/удалении)
@@ -127,7 +129,7 @@ app.post('/api/delete-file', requireAdmin, async (req, res) => {
     const base = path.basename(url);
     const file = path.join(UPLOADS, base);
     if (fs.existsSync(file)) fs.unlinkSync(file);
-    if (ghEnabled()) await ghDeleteFile(`uploads/${base}`, `delete: ${base}`);
+    if (ghEnabled()) { const r = await ghDeleteFile(`uploads/${base}`, `delete: ${base}`); if (!r.ok) console.error('[github] delete', r.error); }
   }
   res.json({ ok: true });
 });
@@ -144,15 +146,24 @@ app.use((err, req, res, next) => {
 //     каждое сохранение и каждый загруженный файл автоматически коммитятся
 //     в GitHub-репозиторий, и после перезапуска сервер поднимает их оттуда.
 // ==========================================================================
+function normalizeRepo(v) {
+  let r = String(v || '').trim();
+  r = r.replace(/^https?:\/\/(www\.)?github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '').trim();
+  return r;
+}
 const GH = {
-  token: process.env.GITHUB_TOKEN || '',
-  repo: process.env.GITHUB_REPO || '',            // например: username/galaxy-destroyer
-  branch: process.env.GITHUB_BRANCH || 'main',
+  token: String(process.env.GITHUB_TOKEN || '').trim().replace(/^Bearer\s+/i, ''),
+  repo: normalizeRepo(process.env.GITHUB_REPO),
+  branch: String(process.env.GITHUB_BRANCH || '').trim(),
 };
+const GH_API = (process.env.GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
+let ghBranchCache = '';
+let ghLastError = '';
 const ghEnabled = () => !!(GH.token && GH.repo);
 
 async function ghFetch(path, opts = {}) {
-  const res = await fetch(`https://api.github.com/repos/${GH.repo}/${path}`, {
+  const cleanPath = String(path || '').replace(/^\/+/, '');
+  const res = await fetch(`${GH_API}/repos/${GH.repo}${cleanPath ? '/' + cleanPath : ''}`, {
     ...opts,
     headers: {
       Authorization: `Bearer ${GH.token}`,
@@ -164,51 +175,164 @@ async function ghFetch(path, opts = {}) {
   });
   return res;
 }
-async function ghPutFile(repoPath, buffer, message) {
-  if (!ghEnabled()) return false;
+// понятная расшифровка ошибок GitHub
+function ghExplain(status, text) {
+  const t = String(text || '');
+  if (status === 401) return 'Токен не подошёл (401 Bad credentials). Проверьте, что GITHUB_TOKEN скопирован целиком, без пробелов, и не удалён на GitHub.';
+  if (status === 403) {
+    if (/rate limit/i.test(t)) return 'GitHub временно ограничил запросы (403 rate limit). Повторите через пару минут.';
+    return 'У токена нет прав на запись (403). Создайте classic-токен с галочкой «repo» (или fine-grained — с правом Contents: Read and write) и обновите GITHUB_TOKEN на Render.';
+  }
+  if (status === 404) return `Репозиторий «${GH.repo}» не найден или токен не имеет к нему доступа (404). Проверьте GITHUB_REPO — он должен быть в виде «логин/название-репозитория», и что токен создан под тем же аккаунтом.`;
+  if (status === 422) return 'GitHub отклонил запрос (422). Чаще всего это неверная ветка (ожидается main) или конфликт версий файла.';
+  if (status === 409) return 'Конфликт версий файла в GitHub (409). Повторите сохранение.';
+  return `GitHub ответил ошибкой ${status}: ${t.slice(0, 160)}`;
+}
+
+// определяем ветку: из GITHUB_BRANCH, иначе default_branch репозитория
+async function ghBranch() {
+  if (GH.branch) return GH.branch;
+  if (ghBranchCache) return ghBranchCache;
   try {
-    let sha;
-    const g = await ghFetch(`${repoPath}?ref=${encodeURIComponent(GH.branch)}`);
-    if (g.status === 200) sha = (await g.json()).sha;
-    else if (g.status !== 404) throw new Error(`GitHub GET ${g.status}: ${(await g.text()).slice(0, 200)}`);
-    const put = await ghFetch(repoPath, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, content: buffer.toString('base64'), branch: GH.branch, ...(sha ? { sha } : {}) }),
-    });
-    if (!put.ok) throw new Error(`GitHub PUT ${put.status}: ${(await put.text()).slice(0, 200)}`);
-    return true;
+    const r = await ghFetch('');
+    if (r.ok) { const j = await r.json(); ghBranchCache = j.default_branch || 'main'; return ghBranchCache; }
+  } catch (e) { /* ignore */ }
+  ghBranchCache = 'main';
+  return 'main';
+}
+
+// сохранить файл в репозиторий (с повтором при конфликте sha)
+async function ghPutFile(repoPath, buffer, message) {
+  if (!ghEnabled()) return { ok: false, error: 'Не заданы GITHUB_TOKEN или GITHUB_REPO' };
+  try {
+    const branch = await ghBranch();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let sha;
+      const g = await ghFetch(`contents/${repoPath}?ref=${encodeURIComponent(branch)}`);
+      if (g.status === 200) sha = (await g.json()).sha;
+      else if (g.status !== 404) {
+        const txt = await g.text();
+        ghLastError = ghExplain(g.status, txt);
+        console.error('[github] GET', repoPath, g.status, txt.slice(0, 200));
+        return { ok: false, error: ghLastError, status: g.status };
+      }
+      const put = await ghFetch(`contents/${repoPath}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, content: buffer.toString('base64'), branch, ...(sha ? { sha } : {}) }),
+      });
+      if (put.ok) { ghLastError = ''; return { ok: true }; }
+      const txt = await put.text();
+      if (put.status === 409 && attempt < 2) { await new Promise(r => setTimeout(r, 350)); continue; }
+      ghLastError = ghExplain(put.status, txt);
+      console.error('[github] PUT', repoPath, put.status, txt.slice(0, 200));
+      return { ok: false, error: ghLastError, status: put.status };
+    }
+    return { ok: false, error: ghLastError || 'Не удалось сохранить в GitHub' };
   } catch (e) {
-    console.error('[github] не удалось сохранить', repoPath, e.message);
-    return false;
+    ghLastError = 'Нет связи с api.github.com: ' + e.message;
+    console.error('[github] сеть', e.message);
+    return { ok: false, error: ghLastError };
   }
 }
 async function ghDeleteFile(repoPath, message) {
-  if (!ghEnabled()) return false;
+  if (!ghEnabled()) return { ok: false };
   try {
-    const g = await ghFetch(`${repoPath}?ref=${encodeURIComponent(GH.branch)}`);
-    if (g.status === 404) return true;
-    if (g.status !== 200) return false;
+    const branch = await ghBranch();
+    const g = await ghFetch(`contents/${repoPath}?ref=${encodeURIComponent(branch)}`);
+    if (g.status === 404) return { ok: true };
+    if (g.status !== 200) return { ok: false, error: ghExplain(g.status, await g.text()) };
     const sha = (await g.json()).sha;
-    const del = await ghFetch(repoPath, {
+    const del = await ghFetch(`contents/${repoPath}`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, sha, branch: GH.branch }),
+      body: JSON.stringify({ message, sha, branch }),
     });
-    return del.ok;
-  } catch (e) { console.error('[github] delete', e.message); return false; }
+    return { ok: del.ok, error: del.ok ? '' : ghExplain(del.status, await del.text()) };
+  } catch (e) { return { ok: false, error: e.message }; }
 }
+// восстановление из GitHub при старте (после сна/перезапуска Render)
+let ghRestoreInfo = { at: 0, content: false, files: 0, error: '' };
+async function ghRestore() {
+  if (!ghEnabled()) return ghRestoreInfo;
+  ghRestoreInfo = { at: Date.now(), content: false, files: 0, error: '' };
+  try {
+    const branch = await ghBranch();
+    // 1) content.json
+    const c = await ghFetch(`contents/data/content.json?ref=${encodeURIComponent(branch)}`);
+    if (c.ok) {
+      const j = await c.json();
+      if (j.content) {
+        const text = Buffer.from(j.content.replace(/\n/g, ''), 'base64').toString('utf8');
+        const parsed = JSON.parse(text);
+        db = parsed; saveDB(db); ghRestoreInfo.content = true;
+      }
+    } else if (c.status !== 404) {
+      ghRestoreInfo.error = ghExplain(c.status, await c.text());
+    }
+    // 2) uploads/
+    const u = await ghFetch(`contents/uploads?ref=${encodeURIComponent(branch)}`);
+    if (u.ok) {
+      const list = await u.json();
+      for (const item of Array.isArray(list) ? list : []) {
+        if (item.type !== 'file') continue;
+        const dest = path.join(UPLOADS, item.name);
+        if (fs.existsSync(dest) && fs.statSync(dest).size === item.size) continue;
+        if (item.download_url) {
+          const dl = await fetch(item.download_url, { headers: { Authorization: `Bearer ${GH.token}`, 'User-Agent': 'galaxy-destroyer-portfolio' } });
+          if (dl.ok) { fs.writeFileSync(dest, Buffer.from(await dl.arrayBuffer())); ghRestoreInfo.files++; }
+        } else if (item.url) {
+          const f = await ghFetch(`contents/uploads/${encodeURIComponent(item.name)}?ref=${encodeURIComponent(branch)}`);
+          if (f.ok) { const fj = await f.json(); if (fj.content) { fs.writeFileSync(dest, Buffer.from(fj.content.replace(/\n/g, ''), 'base64')); ghRestoreInfo.files++; } }
+        }
+      }
+    } else if (u.status !== 404) {
+      if (!ghRestoreInfo.error) ghRestoreInfo.error = ghExplain(u.status, await u.text());
+    }
+  } catch (e) {
+    ghRestoreInfo.error = 'Нет связи с api.github.com: ' + e.message;
+    console.error('[github] restore', e.message);
+  }
+  console.log(`[github] восстановление: контент ${ghRestoreInfo.content ? 'да' : 'нет'}, файлов скачано ${ghRestoreInfo.files}${ghRestoreInfo.error ? ', ошибка: ' + ghRestoreInfo.error : ''}`);
+  return ghRestoreInfo;
+}
+
 function storageMode() {
   if (ghEnabled()) return 'github';
   if (process.env.DATA_DIR && process.env.UPLOADS_DIR) return 'disk';
   return 'ephemeral';
 }
 
+// живая проверка подключения к GitHub (для кнопки в панели)
+app.get('/api/storage/check', requireAdmin, async (req, res) => {
+  if (!GH.token && !GH.repo) return res.json({ ok: false, error: 'Переменные GITHUB_TOKEN и GITHUB_REPO не заданы на Render (Environment).' });
+  if (!GH.token) return res.json({ ok: false, error: 'Не задан GITHUB_TOKEN.' });
+  if (!GH.repo) return res.json({ ok: false, error: 'Не задан GITHUB_REPO (должен быть «логин/название-репозитория»).' });
+  try {
+    const r = await ghFetch('');
+    const txt = await r.text();
+    if (!r.ok) return res.json({ ok: false, error: ghExplain(r.status, txt), repo: GH.repo });
+    const j = JSON.parse(txt);
+    const perms = j.permissions || {};
+    if (j.permissions && !(perms.push || perms.admin || perms.maintain)) {
+      return res.json({ ok: false, repo: GH.repo, error: 'Токен видит репозиторий, но не может в него писать: нет прав push. Нужен classic-токен с галочкой «repo».' });
+    }
+    const br = await ghBranch();
+    const b = await ghFetch(`branches/${encodeURIComponent(br)}`);
+    if (!b.ok) return res.json({ ok: false, repo: GH.repo, error: `Репозиторий доступен, но ветка «${br}» не найдена.` });
+    return res.json({ ok: true, repo: GH.repo, branch: br });
+  } catch (e) {
+    return res.json({ ok: false, error: 'Нет связи с api.github.com: ' + e.message });
+  }
+});
+
 app.get('/api/storage', (req, res) => res.json({
   mode: storageMode(),
   github: ghEnabled(),
   repo: ghEnabled() ? GH.repo : '',
   disk: !!(process.env.DATA_DIR && process.env.UPLOADS_DIR),
+  lastError: ghLastError || ghRestoreInfo.error || '',
+  restored: { content: ghRestoreInfo.content, files: ghRestoreInfo.files, at: ghRestoreInfo.at },
 }));
 
 // ---------- резервная копия: ZIP (без сжатия) с content.json и uploads ----------
@@ -263,6 +387,7 @@ app.get('/api/backup', requireAdmin, (req, res) => {
   res.send(zip);
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   console.log(`\n  ✦ Galaxy Destroyer — серебряное барокко\n  Сайт:   http://localhost:${PORT}\n  Админ:  http://localhost:${PORT}/admin.html  (admin / ${ADMIN_PASSWORD})\n  Хранение: ${storageMode()}${ghEnabled() ? ' (' + GH.repo + ')' : ''}\n`);
+  if (ghEnabled()) await ghRestore();
 });
