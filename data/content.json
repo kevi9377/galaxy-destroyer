@@ -16,10 +16,10 @@
     },
     "music": {
       "enabled": true,
-      "url": "/uploads/demo-silver-waltz.mp3",
-      "title": "Загрузка: Saint-Preux - Toccata ",
+      "url": "/uploads/1798124503759-e0576d-Saint-Preux---Toccata-hitmos-fm-.mp3",
+      "title": "Saint-Preux - Toccata ",
       "autoplay": true,
-      "volume": 0.55
+      "volume": 0.45
     },
     "gallery": {
       "eyebrow": "Избранные работы",
