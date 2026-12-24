@@ -24,7 +24,7 @@
   }
   function toast(msg, isErr = false) {
     const t = $('#adminToast'); t.textContent = msg; t.classList.toggle('err', isErr); t.classList.add('show');
-    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 3200);
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), isErr ? 9000 : 3200);
   }
   function markDirty() { dirty = true; $('#saveAllBtn').textContent = 'Сохранить изменения •'; }
 
@@ -193,7 +193,7 @@
           content.works[i].mediaUrl = res.url;
           content.works[i].mediaType = res.type === 'video' ? 'video' : 'image';
           if (res.type === 'video') content.works[i].poster = '';
-          renderWorks(); markDirty(); toast(res.synced ? 'Медиа загружено и сохранено в GitHub' : 'Медиа загружено');
+          renderWorks(); markDirty(); if (res.storage === 'github') toast(res.synced ? 'Медиа загружено и сохранено в GitHub' : ('Медиа загружено на сайт, но НЕ в GitHub: ' + (res.syncError || 'проверьте токен')), !res.synced); else toast('Медиа загружено');
         } catch (e) { toast(e.message, true); prog.hidden = true; }
       });
     }));
@@ -239,7 +239,7 @@
         content.site.music.url = res.url;
         if (!content.site.music.title || /^demo/i.test(content.site.music.title)) content.site.music.title = file.name.replace(/\.[^.]+$/, '');
         content.site.music.enabled = true;
-        renderMusic(); markDirty(); toast(res.synced ? 'Музыка загружена и сохранена в GitHub' : 'Музыка загружена');
+        renderMusic(); markDirty(); if (res.storage === 'github') toast(res.synced ? 'Музыка загружена и сохранена в GitHub' : ('Музыка загружена на сайт, но НЕ в GitHub: ' + (res.syncError || 'проверьте токен')), !res.synced); else toast('Музыка загружена');
       } catch (e) { toast(e.message, true); }
     };
     $('#musicPickBtn').addEventListener('click', e => { e.stopPropagation(); input.click(); });
@@ -284,7 +284,7 @@
       const btn = $('#saveAllBtn'); btn.disabled = true; btn.textContent = 'Сохранение…';
       const r = await api('/api/content', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(content) });
       dirty = false; btn.textContent = 'Сохранить изменения';
-      if (r.storage === 'github') toast(r.synced ? 'Сохранено на сайте и в GitHub' : 'Сохранено на сайте (в GitHub не удалось — проверьте токен)');
+      if (r.storage === 'github') toast(r.synced ? 'Сохранено на сайте и в GitHub' : ('Сохранено на сайте, но НЕ в GitHub: ' + (r.syncError || 'проверьте токен')), !r.synced);
       else if (r.storage === 'ephemeral') toast('Сохранено — но без постоянного хранилища правки могут сброситься после перезапуска');
       else toast('Изменения сохранены — обновите сайт');
     } catch (e) { toast(e.message, true); $('#saveAllBtn').textContent = 'Сохранить изменения'; }
@@ -303,14 +303,42 @@
       if (st.mode === 'github') {
         box.className = 'storage-note ok';
         box.innerHTML = `✓ Изменения сохраняются в GitHub (<b>${esc(st.repo)}</b>) — переживут перезапуск сайта. Если нужна копия всех файлов, нажмите «Резервная копия».`;
+        if (st.lastError) box.innerHTML += `<br><b>Последняя ошибка GitHub:</b> ${esc(st.lastError)}`;
       } else if (st.mode === 'disk') {
         box.className = 'storage-note ok';
         box.innerHTML = '✓ Сайт работает с постоянным диском — надписи и загруженные файлы сохраняются навсегда.';
       } else {
         box.className = 'storage-note warn';
         box.innerHTML = '⚠ Сейчас сайт запущен без постоянного хранилища: после перезапуска или «сна» Render загруженные файлы и правки могут сброситься. <b>Перед большими изменениями нажмите «Резервная копия»</b> (скачается ZIP с надписями и файлами). Постоянное хранение включается настройками GITHUB_TOKEN/GITHUB_REPO или постоянным диском — см. README.';
+        if (st.lastError) box.innerHTML += `<br><b>Последняя ошибка GitHub:</b> ${esc(st.lastError)}`;
       }
+      // если GitHub настроен — даём кнопку живой проверки токена
+      const chk = $('#storageCheck');
+      if (st.github) {
+        chk.hidden = false; chk.className = 'storage-check';
+        chk.innerHTML = '<span>Хотите убедиться, что токен GitHub работает?</span><button class="btn btn-ghost btn-sm" type="button" id="checkGhBtn">Проверить подключение</button>';
+        $('#checkGhBtn').addEventListener('click', checkGh);
+      } else { chk.hidden = true; }
     } catch (e) { box.hidden = true; }
+  }
+
+  async function checkGh() {
+    const chk = $('#storageCheck');
+    chk.className = 'storage-check'; chk.innerHTML = '<span>Проверяю GitHub…</span>';
+    try {
+      const r = await api('/api/storage/check');
+      if (r.ok) {
+        chk.className = 'storage-check ok';
+        chk.innerHTML = `<span>✓ Всё в порядке: репозиторий <code>${esc(r.repo)}</code>, ветка <code>${esc(r.branch)}</code>. Сохранения будут уходить в GitHub.</span><button class="btn btn-ghost btn-sm" type="button" id="checkGhBtn">Проверить ещё раз</button>`;
+      } else {
+        chk.className = 'storage-check err';
+        chk.innerHTML = `<span>✕ ${esc(r.error || 'Ошибка подключения')}</span><button class="btn btn-ghost btn-sm" type="button" id="checkGhBtn">Проверить ещё раз</button>`;
+      }
+    } catch (e) {
+      chk.className = 'storage-check err';
+      chk.innerHTML = `<span>✕ ${esc(e.message || 'Ошибка')}</span>`;
+    }
+    const b = $('#checkGhBtn'); if (b) b.addEventListener('click', checkGh);
   }
 
   // ---------- запуск ----------
@@ -321,6 +349,13 @@
     showAdmin();
     renderTexts(); renderAbout(); renderWorks(); renderMusic(); renderLook(); bindMusicUpload(); renderStorage();
     dirty = false; $('#saveAllBtn').textContent = 'Сохранить изменения';
+    // если после сна Render поднял данные из GitHub — скажем об этом
+    try {
+      const st = await api('/api/storage');
+      if (st.mode === 'github' && st.restored && (st.restored.content || st.restored.files > 0)) {
+        toast(`Данные восстановлены из GitHub: надписи ${st.restored.content ? 'да' : 'нет'}, файлов ${st.restored.files}`);
+      }
+    } catch (e) {}
   }
   if (location.protocol === 'file:') {
     const card = document.querySelector('.login-card');
